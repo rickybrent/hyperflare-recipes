@@ -4,6 +4,9 @@
 
 """Recipe-owned ImageProcessorSpec definitions for official Hyperflare vision recipes."""
 
+import json
+from pathlib import Path
+
 from ignition.preparation.frontend import ImageProcessorSpec
 
 _QWEN_OPTIONAL_PROCESSOR_FIELDS = {
@@ -231,3 +234,67 @@ MIMO_V2_IMAGE_SPEC = ImageProcessorSpec(
     },
     extract=_extract_mimo,
 )
+
+
+def _gemma4_token_content(value):
+    if isinstance(value, dict):
+        value = value.get("content")
+    if not isinstance(value, str):
+        raise ValueError("special token must be a string or an object with string content")
+    return value
+
+
+def gemma4_image_spec(snapshot, *, tokenizer_config=None) -> ImageProcessorSpec:
+    """Build a recipe-owned Gemma 4 ImageProcessorSpec anchored to ``snapshot``."""
+    from tokenizers import Tokenizer
+
+    snapshot = Path(snapshot)
+    resolved_tokenizer_config = (
+        json.loads((snapshot / "tokenizer_config.json").read_text())
+        if tokenizer_config is None
+        else tokenizer_config
+    )
+
+    def _extract(image, model):
+        tokens = {}
+        for field, key in (("image_token", "image_token"), ("start_token", "boi_token"), ("end_token", "eoi_token")):
+            if resolved_tokenizer_config.get(key) is None:
+                raise ValueError(f"missing Gemma 4 {key}")
+            tokens[field] = _gemma4_token_content(resolved_tokenizer_config[key])
+        tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
+        for field, id_key in (("image_token", "image_token_id"), ("start_token", "boi_token_id"), ("end_token", "eoi_token_id")):
+            tok = tokens[field]
+            token_id = tokenizer.token_to_id(tok)
+            if token_id is None or tokenizer.encode(tok, add_special_tokens=False).ids != [token_id]:
+                raise ValueError(f"Gemma 4 {field} must encode as a single vocabulary token")
+            expected_id = model.get(id_key)
+            if expected_id is not None and (type(expected_id) is not int or expected_id != token_id):
+                raise ValueError(f"Gemma 4 {id_key} does not match tokenizer vocabulary")
+        return {
+            "patch_size": image["patch_size"],
+            "pooling_kernel_size": image["pooling_kernel_size"],
+            "max_soft_tokens": image.get("max_soft_tokens"),
+            **tokens,
+        }
+
+    return ImageProcessorSpec(
+        profile="gemma4",
+        label="Gemma 4",
+        processor_fields={"processor_class": "Gemma4Processor"},
+        image_processor_key="image_processor",
+        image_processor_fields={
+            "image_processor_type": "Gemma4ImageProcessor",
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "do_resize": True,
+            "do_rescale": True,
+            "do_normalize": False,
+            "image_mean": [0.0, 0.0, 0.0],
+            "image_std": [1.0, 1.0, 1.0],
+        },
+        image_processor_optional_fields={"resample": 3, "rescale_factor": 1 / 255, "do_convert_rgb": True},
+        model_types=("gemma4",),
+        vision_fields={"model_type": "gemma4_vision", "patch_size": 16, "pooling_kernel_size": 3},
+        default_preprocessor="processor_config.json",
+        extract=_extract,
+    )
