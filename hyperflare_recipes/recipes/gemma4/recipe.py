@@ -4,8 +4,9 @@
 
 """Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from ignition.declaration import (
     Checkpoint,
@@ -16,9 +17,14 @@ from ignition.declaration import (
 )
 from ignition.parameters import (
     MixedPrefillParameters,
+    ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    UsageError,
+    VisionParameters,
+    explicit_flags_from_args,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -28,12 +34,83 @@ from hyperflare_recipes.parameters import (
 )
 
 
+def _checkpoint_supports_vision(checkpoint: Any, alias: str | None = None) -> bool:
+    """Return whether a checkpoint's vision tower is supported by the Gemma 4 recipe."""
+    if checkpoint is not None and checkpoint.architecture != "Gemma4ForConditionalGeneration":
+        return False
+    key = f"{getattr(checkpoint, 'alias', '')} {getattr(checkpoint, 'repository', '')} {alias or ''}".casefold()
+    return not any(tag in key for tag in ("e2b", "e4b", "12b"))
+
+
 @dataclass(frozen=True)
 class Gemma4Parameters(RecipeParameters):
     """Preparation parameters for Gemma 4 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+
+    def _for_context(self, context: ParameterContext | None) -> "Gemma4Parameters":
+        if (
+            self.vision is not None
+            and not self.vision.language_model_only
+            and context is not None
+            and context.checkpoint is not None
+            and not _checkpoint_supports_vision(context.checkpoint, context.alias)
+        ):
+            return replace(
+                self,
+                vision=replace(self.vision, language_model_only=True, image_concurrency=None),
+            )
+        return self
+
+    def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> "Gemma4Parameters":
+        resolved = super().resolve(args, configuration, alias, context)
+        if resolved.vision is not None and not _checkpoint_supports_vision(context.checkpoint, alias):
+            if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit_flags_from_args(args):
+                raise UsageError(
+                    f"{alias}: vision tower is not parameterized for this checkpoint; "
+                    "omit --image-concurrency or pass --language-model-only"
+                )
+            return replace(
+                resolved,
+                vision=replace(resolved.vision, language_model_only=True, image_concurrency=None),
+            )
+        return resolved
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if (
+            self.vision is not None
+            and not self.vision.language_model_only
+            and context.checkpoint is not None
+            and not _checkpoint_supports_vision(context.checkpoint, context.alias)
+        ):
+            if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
+                raise UsageError(
+                    f"{context.alias}: vision tower is not parameterized for this checkpoint; "
+                    "omit --image-concurrency or pass --language-model-only"
+                )
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        return super(Gemma4Parameters, self._for_context(context)).adjust_rank_costs(costs, context)
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        return super(Gemma4Parameters, self._for_context(context)).capacity_relief_options(attempt, context)
+
+    def validate_for_benchmark(self, settings: Any, context: ParameterContext) -> None:
+        super(Gemma4Parameters, self._for_context(context)).validate_for_benchmark(settings, context)
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        return super(Gemma4Parameters, self._for_context(context)).manifest_parameters(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        return super(Gemma4Parameters, self._for_context(context)).reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        return super(Gemma4Parameters, self._for_context(context)).to_dict(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        return super(Gemma4Parameters, self._for_context(context)).status_parts(context)
 
 
 _GRAPH_BYTES = 4 << 30
@@ -143,6 +220,8 @@ RECIPE = Recipe(
     served_model_name="Gemma-4",
     prepare=prepare,
     usage=usage,
+    max_images=4,
+    image_bytes=32 << 20,
     # Gemma 4 model card sampling recommendations: https://huggingface.co/google/gemma-4-26B-A4B-it.
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
@@ -262,6 +341,7 @@ RECIPE = Recipe(
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),
