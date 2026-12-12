@@ -356,6 +356,7 @@ class PreparedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=self.inputs.query_lengths[:b],
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
@@ -441,8 +442,16 @@ class PreparedRound:
         target.run(target_scratch, logits.view(b, w, -1), candidates=drafts)
         verify_scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
                           for name, (shape, dtype) in verify.layout.items()}
-        acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
-                                target_scratch["valid"], disjoint=True, drafts=drafts, draft_valid=valid)
+        acceptance = verify.run(
+            verify_scratch,
+            probabilities,
+            target_scratch["probabilities"],
+            target_scratch["valid"],
+            disjoint=True,
+            consume_inputs=True,
+            drafts=drafts,
+            draft_valid=valid,
+        )
         committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=candidates)
         counts = committed.emitted_count
         selected = hidden.view(b, w, self.hidden)[torch.arange(b, device=slots.device), (counts - 1).long().clamp_min(0)]
@@ -574,6 +583,7 @@ class PreparedMixedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=dummy_limits,
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
@@ -744,6 +754,7 @@ class PreparedMixedRound:
             target_scratch["probabilities"],
             target_scratch["valid"],
             disjoint=True,
+            consume_inputs=True,
             drafts=drafts,
             draft_valid=valid,
             slots=d_slots,
